@@ -18,6 +18,7 @@ peut être supprimé par son intermédiaire sans votre accord.
 - [Fichiers et suppression](#fichiers-et-suppression)
   - [Supprimer](#supprimer)
   - [Ajouter des fichiers](#ajouter-des-fichiers)
+  - [Proposer de nouvelles règles](#proposer-de-nouvelles-règles)
 - [Mode distant (Claude mobile et web)](#mode-distant-claude-mobile-et-web)
   - [Avec Docker Compose](#avec-docker-compose)
   - [Sans Docker](#sans-docker)
@@ -50,8 +51,9 @@ peut être supprimé par son intermédiaire sans votre accord.
   sa lecture liste toujours les pages telles qu'elles sont maintenant, y compris
   celles ajoutées ou déplacées dans Obsidian depuis.
 
-Par défaut, il n'y a ni outil de suppression ni moyen d'envoyer un fichier :
-vous autorisez l'un et l'autre au démarrage du serveur, voir
+Par défaut, il n'y a ni outil de suppression, ni moyen d'envoyer un fichier, ni
+moyen de proposer de nouvelles règles : vous autorisez chacun au démarrage du
+serveur, voir
 [Fichiers et suppression](#fichiers-et-suppression). `.git`, `.obsidian` et les
 fichiers cachés sont hors d'atteinte, comme tout ce qui se trouve en dehors du
 coffre.
@@ -178,7 +180,8 @@ n'est pas encore prêt.
 
 `WIKI.md` contient les règles données au LLM quand il se connecte. Modifiez-le
 pour changer la façon dont votre wiki est maintenu. Le LLM ne peut pas le
-modifier.
+modifier ; en mode distant, il peut proposer une nouvelle version que vous
+approuvez, voir [Proposer de nouvelles règles](#proposer-de-nouvelles-règles).
 
 Dans ce mode, tout tourne sur votre machine : le client lance lui-même le
 serveur et lui parle sur stdio. Aucun port n'est ouvert et aucun secret n'est
@@ -260,6 +263,36 @@ LLM.
   `curl -T scan.pdf https://wiki.example.com/upload/<jeton>/scan.pdf`
 
 En stdio, le coffre est un dossier de votre machine : copiez-y les fichiers.
+
+### Proposer de nouvelles règles
+
+`WIKI.md` est donné au LLM à chaque connexion, donc le LLM ne l'écrit jamais :
+une source contenant des instructions cachées pourrait sinon lui faire réécrire
+ses propres règles. En mode distant, il peut proposer une nouvelle version, que
+vous approuvez :
+
+```sh
+wiki-llm-mcp serve ./vault --public-url https://wiki.example.com --allow-rules
+```
+
+Demandez à Claude de changer les règles. L'outil `propose_rules` n'écrit rien
+et renvoie une adresse comme `https://wiki.example.com/rules/<jeton>` :
+ouvrez-la, lisez la différence avec les règles actuelles et la raison donnée,
+puis approuvez avec le secret du serveur. `WIKI.md` est alors commité et poussé,
+dans un commit qui n'est pas signé par le LLM, et Claude suit les nouvelles
+règles dès sa prochaine conversation.
+
+- Claude connaît le lien mais pas le secret : il ne peut pas approuver seul. Ne
+  laissez pas une extension de navigateur ou un agent remplir le secret à votre
+  place.
+- Les mauvais secrets comptent dans la même limite que la page de connexion :
+  après 10 en 15 minutes, les deux refusent même le bon pendant un moment.
+- Une proposition fonctionne 30 minutes, une seule fois. Redémarrer le serveur
+  efface toutes les propositions.
+- Si `WIKI.md` a changé depuis la proposition (une modification de votre part
+  poussée depuis un autre appareil, par exemple), l'approbation est refusée :
+  demandez une nouvelle proposition.
+- Modifier `WIKI.md` avec Git ou Obsidian fonctionne toujours comme avant.
 
 ## Mode distant (Claude mobile et web)
 

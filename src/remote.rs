@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
@@ -18,8 +19,9 @@ use crate::oauth::{
     authorization_server, authorize_page, authorize_submit, protected_resource, register,
     require_token, token, OAuth, OAuthConfig, TokenStore,
 };
+use crate::rules::{self, Rules};
 use crate::server::{Options, WikiServer};
-use crate::upload::{self, Uploads};
+use crate::upload::{self, Uploads, LINK_LIFETIME};
 use crate::vault::{canonical, Vault, MAX_FILE_BYTES};
 
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -42,27 +44,35 @@ fn state_dir_of(root: &Path) -> Result<PathBuf> {
 pub struct Allowed {
     pub delete: bool,
     pub upload: bool,
+    /// Proposing new rules, which the owner approves on a page.
+    pub rules: bool,
 }
 
 pub fn build_app(vault: Vault, config: OAuthConfig, allowed: Allowed) -> Result<Router> {
-    let uploads = allowed
-        .upload
-        .then(|| Uploads::new(vault.clone(), &config.public_url));
-    build_app_with(vault, config, allowed.delete, uploads)
+    build_app_with(vault, config, allowed, LINK_LIFETIME)
 }
 
+/// Same, with upload links and rules proposals living `link_lifetime`.
 pub fn build_app_with(
     vault: Vault,
     config: OAuthConfig,
-    allow_delete: bool,
-    uploads: Option<Uploads>,
+    allowed: Allowed,
+    link_lifetime: Duration,
 ) -> Result<Router> {
+    let public_url = config.public_url.clone();
     let oauth = OAuth::new(config)?;
+    let uploads = allowed
+        .upload
+        .then(|| Uploads::with_lifetime(vault.clone(), &public_url, link_lifetime));
+    let rules = allowed
+        .rules
+        .then(|| Rules::with_lifetime(vault.clone(), oauth.clone(), &public_url, link_lifetime));
     let server = WikiServer::with_options(
         vault,
         Options {
-            allow_delete,
+            allow_delete: allowed.delete,
             uploads: uploads.clone(),
+            rules: rules.clone(),
         },
     );
     let mcp = StreamableHttpService::new(
@@ -98,19 +108,28 @@ pub fn build_app_with(
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_OAUTH_BODY_BYTES))
         .with_state(oauth);
-    let app = open.merge(protected);
+    let mut app = open.merge(protected);
     // An upload link is its own credential: whoever holds it may add files
     // for as long as it lives, without a token.
-    Ok(match uploads {
-        Some(uploads) => app.merge(
+    if let Some(uploads) = uploads {
+        app = app.merge(
             Router::new()
                 .route("/upload/{token}", get(upload::page))
                 .route("/upload/{token}/{name}", put(upload::receive))
                 .layer(DefaultBodyLimit::max(MAX_FILE_BYTES as usize))
                 .with_state(uploads),
-        ),
-        None => app,
-    })
+        );
+    }
+    // A rules link only shows the proposal: approving it takes the secret.
+    if let Some(rules) = rules {
+        app = app.merge(
+            Router::new()
+                .route("/rules/{token}", get(rules::page).post(rules::approve))
+                .layer(DefaultBodyLimit::max(MAX_OAUTH_BODY_BYTES))
+                .with_state(rules),
+        );
+    }
+    Ok(app)
 }
 
 pub async fn serve(

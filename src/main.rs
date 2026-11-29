@@ -52,6 +52,11 @@ enum Commands {
         /// (PDF, images) from a browser. Remote mode only.
         #[arg(long, requires = "public_url")]
         allow_upload: bool,
+        /// Offer a tool that proposes new rules (WIKI.md). Nothing changes
+        /// until the owner approves the proposal on a page, with the server
+        /// secret. Remote mode only.
+        #[arg(long, requires = "public_url")]
+        allow_rules: bool,
     },
     /// Disconnect every remote client of a vault.
     Revoke { path: PathBuf },
@@ -107,6 +112,7 @@ async fn main() -> Result<()> {
             let options = Options {
                 allow_delete,
                 uploads: None,
+                rules: None,
             };
             let server = WikiServer::with_options(open_vault(&path, init)?, options);
             eprintln!("wiki-llm-mcp: serving {} over stdio", path.display());
@@ -120,6 +126,7 @@ async fn main() -> Result<()> {
             allow_redirect_uri,
             allow_delete,
             allow_upload,
+            allow_rules,
         } => {
             let public_url = normalize_public_url(&public_url)?;
             let vault = open_vault(&path, init)?;
@@ -151,6 +158,7 @@ async fn main() -> Result<()> {
             let allowed = remote::Allowed {
                 delete: allow_delete,
                 upload: allow_upload,
+                rules: allow_rules,
             };
             remote::serve(vault, config, allowed, bind).await?;
         }

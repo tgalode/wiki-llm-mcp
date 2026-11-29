@@ -18,6 +18,7 @@ through it unless you allow it.
 - [Files and deletion](#files-and-deletion)
   - [Deleting](#deleting)
   - [Adding files](#adding-files)
+  - [Proposing new rules](#proposing-new-rules)
 - [Remote mode (Claude mobile and web)](#remote-mode-claude-mobile-and-web)
   - [With Docker Compose](#with-docker-compose)
   - [Without Docker](#without-docker)
@@ -48,8 +49,8 @@ through it unless you allow it.
   a read of it always lists the pages as they are now, including those added or
   moved in Obsidian since.
 
-By default there is no delete tool and no way to send a file: you allow each
-of them when starting the server, see
+By default there is no delete tool, no way to send a file and no way to
+propose new rules: you allow each of them when starting the server, see
 [Files and deletion](#files-and-deletion). `.git`, `.obsidian` and hidden files
 are out of reach, as is anything outside the vault.
 
@@ -168,7 +169,9 @@ up Git. Existing notes stay where they are; their original state is committed fi
 `serve --init` does it on the first start, if the folder is not ready yet.
 
 `WIKI.md` holds the rules given to the LLM when it connects. Edit it to change
-how your wiki is maintained. The LLM cannot modify it.
+how your wiki is maintained. The LLM cannot modify it; in remote mode it can
+propose a new version that you approve, see
+[Proposing new rules](#proposing-new-rules).
 
 In this mode everything runs on your machine: the client starts the server
 itself and talks to it over stdio. No port is opened and no secret is needed.
@@ -243,6 +246,34 @@ in a commit that is not signed by the LLM.
   `curl -T scan.pdf https://wiki.example.com/upload/<token>/scan.pdf`
 
 Over stdio the vault is a folder on your machine: copy the files into it.
+
+### Proposing new rules
+
+`WIKI.md` is given to the LLM at every connection, so the LLM never writes it:
+a source with hidden instructions could otherwise make it rewrite its own
+rules. In remote mode, it can propose a new version that you approve:
+
+```sh
+wiki-llm-mcp serve ./vault --public-url https://wiki.example.com --allow-rules
+```
+
+Ask Claude to change the rules. The `propose_rules` tool writes nothing and
+returns an address such as `https://wiki.example.com/rules/<token>`: open it,
+read the difference with the current rules and the reason given, and approve
+with the server secret. `WIKI.md` is then committed and pushed, in a commit that
+is not signed by the LLM, and Claude follows the new rules from its next
+conversation.
+
+- Claude knows the link but not the secret, so it cannot approve on its own.
+  Do not let a browser extension or an agent fill in the secret for you.
+- Wrong secrets count against the same limit as the connection page: after 10
+  in 15 minutes, both refuse even the right one for a while.
+- A proposal works for 30 minutes and only once. Restarting the server drops
+  every proposal.
+- If `WIKI.md` changed since the proposal was made (an edit of yours pushed
+  from another device, for example), the approval is refused: ask for a new
+  proposal.
+- Editing `WIKI.md` with Git or Obsidian keeps working as before.
 
 ## Remote mode (Claude mobile and web)
 

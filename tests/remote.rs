@@ -14,10 +14,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::{tempdir, TempDir};
 use tower::ServiceExt;
-use wiki_llm_mcp::init::init;
+use wiki_llm_mcp::init::{init, RULES_FILE};
 use wiki_llm_mcp::oauth::{normalize_public_url, Lifetimes, OAuthConfig};
 use wiki_llm_mcp::remote::{build_app, build_app_with, revoke_all, state_dir, Allowed};
-use wiki_llm_mcp::upload::Uploads;
 use wiki_llm_mcp::vault::{canonical, Vault};
 
 const BASE: &str = "https://wiki.example.com";
@@ -51,8 +50,8 @@ fn harness() -> Harness {
     harness_with(Lifetimes::default())
 }
 
-/// A server whose owner allowed deleting and uploading; `link_lifetime`
-/// overrides how long upload links live.
+/// A server whose owner allowed everything; `link_lifetime` overrides how
+/// long upload links and rules proposals live.
 fn harness_allowing(link_lifetime: Option<Duration>) -> Harness {
     let dir = tempdir().unwrap();
     init(dir.path()).unwrap();
@@ -65,19 +64,14 @@ fn harness_allowing(link_lifetime: Option<Duration>) -> Harness {
         extra_redirects: vec![],
         lifetimes: Lifetimes::default(),
     };
+    let allowed = Allowed {
+        delete: true,
+        upload: true,
+        rules: true,
+    };
     let app = match link_lifetime {
-        Some(lifetime) => {
-            let uploads = Uploads::with_lifetime(vault.clone(), BASE, lifetime);
-            build_app_with(vault, config, true, Some(uploads))
-        }
-        None => build_app(
-            vault,
-            config,
-            Allowed {
-                delete: true,
-                upload: true,
-            },
-        ),
+        Some(lifetime) => build_app_with(vault, config, allowed, lifetime),
+        None => build_app(vault, config, allowed),
     };
     Harness {
         dir,
@@ -306,13 +300,19 @@ async fn full_flow_gives_access_to_the_vault_tools() {
     let response = h.mcp(Some(access), tools_list()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let text = body_text(response).await;
-    // Deleting and uploading are offered only when the owner allowed them.
+    // Deleting, uploading and proposing rules are offered only when the
+    // owner allowed them.
     assert!(
         text.contains("apply_changes")
             && !text.contains("\"delete\"")
-            && !text.contains("upload_link"),
+            && !text.contains("upload_link")
+            && !text.contains("propose_rules"),
         "{text}"
     );
+    let response = h.get("/rules/anything").await;
+    assert_ne!(response.status(), StatusCode::OK);
+    let response = h.post_form("/rules/anything", &[("secret", SECRET)]).await;
+    assert_ne!(response.status(), StatusCode::OK);
     let response = h.get("/upload/anything").await;
     assert_ne!(response.status(), StatusCode::OK);
     let response = h.put("/upload/anything/x.pdf", b"x").await;
@@ -702,7 +702,9 @@ async fn an_allowed_delete_tool_deletes_through_mcp() {
     let response = h.mcp(Some(&access), tools_list()).await;
     let text = body_text(response).await;
     assert!(
-        text.contains("\"delete\"") && text.contains("upload_link"),
+        text.contains("\"delete\"")
+            && text.contains("upload_link")
+            && text.contains("propose_rules"),
         "{text}"
     );
 
@@ -828,4 +830,157 @@ async fn an_upload_larger_than_the_limit_is_refused() {
     let response = h.put(&format!("{path}/huge.bin"), &too_large).await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(!h.dir.path().join("raw/huge.bin").exists());
+}
+
+// ---------------------------------------------------------------- rules
+
+const NEW_RULES: &str = "# Wiki rules\n\nWrite every page in French.\n<b>bold</b>\n";
+
+impl Harness {
+    fn rules(&self) -> String {
+        fs::read_to_string(self.dir.path().join(RULES_FILE)).unwrap()
+    }
+
+    fn last_author(&self) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.dir.path())
+            .args(["log", "-1", "--format=%an"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Proposes rules and returns the path of the review page.
+    async fn propose(&self, access: &str, content: &str) -> String {
+        let result = self
+            .call(
+                access,
+                "propose_rules",
+                json!({"reason":"the owner asked for French","content":content}),
+            )
+            .await;
+        assert_ne!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let proposal: Value = serde_json::from_str(text).unwrap();
+        let url = proposal["url"].as_str().unwrap();
+        assert!(url.starts_with(&format!("{BASE}/rules/")), "{url}");
+        url[BASE.len()..].to_string()
+    }
+
+    async fn instructions(&self, access: &str) -> String {
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"test","version":"0"}}});
+        let response = self.mcp(Some(access), message).await;
+        let answer: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        answer["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+#[tokio::test]
+async fn proposed_rules_change_nothing_until_the_owner_approves_with_the_secret() {
+    let h = harness_allowing(None);
+    let access = h.access().await;
+    let before = h.rules();
+    let path = h.propose(&access, NEW_RULES).await;
+    assert_eq!(h.rules(), before, "a proposal writes nothing");
+
+    let response = h.get(&path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let page = body_text(response).await;
+    assert!(page.contains("the owner asked for French"), "{page}");
+    assert!(page.contains("+ Write every page in French."), "{page}");
+    assert!(page.contains("&lt;b&gt;bold&lt;/b&gt;") && !page.contains("<b>bold"));
+
+    // The link alone, which Claude knows, approves nothing.
+    let response = h.post_form(&path, &[]).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = h.post_form(&path, &[("secret", "not the secret")]).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(body_text(response).await.contains("Wrong secret."));
+    assert_eq!(h.rules(), before);
+
+    let response = h.post_form(&path, &[("secret", SECRET)]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.contains("Rules approved"));
+    assert_eq!(h.rules(), NEW_RULES);
+    assert_ne!(h.last_author(), "Claude (wiki-llm-mcp)");
+    // Applied at the next connection, without a restart.
+    assert!(h
+        .instructions(&access)
+        .await
+        .contains("Write every page in French."));
+
+    // Approved once only.
+    let response = h.post_form(&path, &[("secret", SECRET)]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(h.get(&path).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_approval_never_overwrites_rules_the_owner_changed_since() {
+    let h = harness_allowing(None);
+    let access = h.access().await;
+    let path = h.propose(&access, NEW_RULES).await;
+    let owner_version = "# Wiki rules\n\nThe owner's own edit.\n";
+    fs::write(h.dir.path().join(RULES_FILE), owner_version).unwrap();
+
+    let response = h.post_form(&path, &[("secret", SECRET)]).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .contains("changed since this proposal"));
+    assert_eq!(h.rules(), owner_version);
+    assert_eq!(h.get(&path).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn wrong_secrets_on_the_rules_page_count_against_the_login_limit() {
+    let h = harness_allowing(None);
+    let access = h.access().await;
+    let path = h.propose(&access, NEW_RULES).await;
+    for _ in 0..10 {
+        let response = h.post_form(&path, &[("secret", "guess")]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let response = h.post_form(&path, &[("secret", SECRET)]).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let client = h.client().await;
+    let response = h.submit_secret(&client, SECRET).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(h.rules(), NEW_RULES);
+}
+
+#[tokio::test]
+async fn useless_or_oversized_rules_proposals_are_refused() {
+    let h = harness_allowing(None);
+    let access = h.access().await;
+    let current = h.rules();
+    let too_long = "x".repeat(16_001);
+    let cases = [
+        json!({"reason":"r","content":"  \n"}),
+        json!({"reason":"r","content":current}),
+        json!({"reason":"r","content":too_long}),
+        json!({"reason":"  ","content":NEW_RULES}),
+    ];
+    for arguments in cases {
+        let result = h.call(&access, "propose_rules", arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_rules_proposal_is_refused() {
+    let h = harness_allowing(Some(Duration::ZERO));
+    let access = h.access().await;
+    let path = h.propose(&access, NEW_RULES).await;
+    assert_eq!(h.get(&path).await.status(), StatusCode::NOT_FOUND);
+    let response = h.post_form(&path, &[("secret", SECRET)]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_ne!(h.rules(), NEW_RULES);
 }

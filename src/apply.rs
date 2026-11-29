@@ -621,6 +621,30 @@ pub fn add_file(vault: &Vault, path: &str, bytes: Vec<u8>) -> Result<ApplyReport
     transact(vault, &reason, None, |plan| plan.add_file(path, bytes))
 }
 
+/// The rules file as it is now, empty when there is none: what a proposal of
+/// new rules is compared with.
+pub fn current_rules(vault: &Vault) -> String {
+    vault.read_page(RULES_FILE).unwrap_or_default()
+}
+
+/// Replaces the rules file with a version the owner approved. The commit is
+/// not signed by the LLM, which only proposed it. Refused when the rules
+/// changed since the proposal was made, so that an approval never overwrites
+/// a newer version the owner wrote in the meantime.
+pub fn replace_rules(vault: &Vault, content: &str, base_revision: &str) -> Result<ApplyReport> {
+    let reason = check_reason("Rules updated (approved by the owner)")?;
+    transact(vault, &reason, None, |plan| {
+        ensure_size(RULES_FILE, content)?;
+        plan.vault.check_writable(RULES_FILE)?;
+        // Read after the pull: an edit the owner pushed from another device counts.
+        if revision(&current_rules(plan.vault)) != base_revision {
+            bail!("{RULES_FILE} changed since this proposal was made: ask for a new one");
+        }
+        plan.set(RULES_FILE, content.to_string());
+        Ok(())
+    })
+}
+
 /// The steps every write goes through: lock, save the owner's work, take in
 /// the remote, validate the whole plan, then write, commit and push.
 fn transact(

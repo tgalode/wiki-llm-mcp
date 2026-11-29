@@ -244,6 +244,17 @@ pub struct OAuth {
 
 pub type SharedOAuth = Arc<OAuth>;
 
+pub(crate) enum OwnerRefusal {
+    /// Too many wrong secrets lately: even the right one is refused for now.
+    Blocked,
+    WrongSecret,
+}
+
+impl OwnerRefusal {
+    pub(crate) const BLOCKED_MESSAGE: &'static str =
+        "Too many failed attempts. Try again in 15 minutes.";
+}
+
 /// The client's details live in its id: registration stores nothing, so it
 /// cannot be used to fill the server, and every use is validated again.
 #[derive(Debug, Serialize, Deserialize)]
@@ -356,6 +367,20 @@ impl OAuth {
             .lock()
             .expect("not poisoned")
             .push_back(now());
+    }
+
+    /// Whether `given` is the owner's secret. Failures count against the same
+    /// limit wherever the secret is asked for, so that no page can be used to
+    /// guess it faster.
+    pub(crate) fn check_owner(&self, given: &str) -> Result<(), OwnerRefusal> {
+        if self.login_is_blocked() {
+            return Err(OwnerRefusal::Blocked);
+        }
+        if !same_secret(given, &self.secret) {
+            self.record_login_failure();
+            return Err(OwnerRefusal::WrongSecret);
+        }
+        Ok(())
     }
 
     fn issue_code(&self, params: &AuthorizeParams) -> Result<String> {
@@ -675,16 +700,15 @@ pub async fn authorize_submit(
         Ok(client) => client,
         Err(message) => return error_page(StatusCode::BAD_REQUEST, message),
     };
-    if oauth.login_is_blocked() {
-        return error_page(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed attempts. Try again in 15 minutes.",
-        );
-    }
-    if !same_secret(params.secret.as_deref().unwrap_or(""), &oauth.secret) {
-        oauth.record_login_failure();
-        let page = consent_page(&params, &client, Some("Wrong secret."));
-        return html(StatusCode::UNAUTHORIZED, page);
+    match oauth.check_owner(params.secret.as_deref().unwrap_or("")) {
+        Ok(()) => {}
+        Err(OwnerRefusal::Blocked) => {
+            return error_page(StatusCode::TOO_MANY_REQUESTS, OwnerRefusal::BLOCKED_MESSAGE)
+        }
+        Err(OwnerRefusal::WrongSecret) => {
+            let page = consent_page(&params, &client, Some("Wrong secret."));
+            return html(StatusCode::UNAUTHORIZED, page);
+        }
     }
     let Ok(code) = oauth.issue_code(&params) else {
         return error_page(

@@ -30,6 +30,7 @@ services:
       - 0.0.0.0:8787
       # Off by default, see "Files and deletion" in the README:
       # - --allow-upload
+      # - --allow-rules
       # - --allow-delete
     volumes:
       - ${VAULT:-./vault}:/vault
