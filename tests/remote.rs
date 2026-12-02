@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tempfile::{tempdir, TempDir};
 use tower::ServiceExt;
 use wiki_llm_mcp::init::{init, RULES_FILE};
+use wiki_llm_mcp::notes::NotesAccess;
 use wiki_llm_mcp::oauth::{normalize_public_url, Lifetimes, OAuthConfig};
 use wiki_llm_mcp::remote::{build_app, build_app_with, revoke_all, state_dir, Allowed};
 use wiki_llm_mcp::vault::{canonical, Vault};
@@ -68,6 +69,7 @@ fn harness_allowing(link_lifetime: Option<Duration>) -> Harness {
         delete: true,
         upload: true,
         rules: true,
+        notes: None,
     };
     let app = match link_lifetime {
         Some(lifetime) => build_app_with(vault, config, allowed, lifetime),
@@ -983,4 +985,224 @@ async fn an_expired_rules_proposal_is_refused() {
     let response = h.post_form(&path, &[("secret", SECRET)]).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_ne!(h.rules(), NEW_RULES);
+}
+
+// ---------------------------------------------------------------- notes
+
+const NOTES_KEY: &str = "0123456789abcdef0123456789abcdef-notes";
+
+/// A server that accepts notes, and nothing else beyond the defaults.
+fn harness_with_notes() -> Harness {
+    let dir = tempdir().unwrap();
+    init(dir.path()).unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let config = OAuthConfig {
+        public_url: BASE.to_string(),
+        secret: SECRET.to_string(),
+        state_dir: state_dir(&vault).unwrap(),
+        extra_redirects: vec![],
+        lifetimes: Lifetimes::default(),
+    };
+    let allowed = Allowed {
+        notes: Some(NotesAccess {
+            key: NOTES_KEY.to_string(),
+            folder: "raw/notes".to_string(),
+        }),
+        ..Allowed::default()
+    };
+    Harness {
+        dir,
+        app: build_app(vault, config, allowed).unwrap(),
+    }
+}
+
+impl Harness {
+    async fn post_note(&self, key: Option<&str>, body: impl Into<Body>) -> Response {
+        let mut request = Request::post("/api/notes")
+            .header(header::HOST, "wiki:8787")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(key) = key {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        self.send(request.body(body.into()).unwrap()).await
+    }
+
+    fn commit_count(&self) -> usize {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.dir.path())
+            .args(["rev-list", "--count", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+}
+
+/// Kept as text: a `Value` would sort the properties, whose order counts.
+const A_NOTE: &str = r#"{
+    "title": "Réunion avec Yoann",
+    "content": "On attend janvier.",
+    "date": "2026-12-02T23:40:00+01:00",
+    "properties": {"type": "note", "source": "dodash", "cree": "2026-12-02T23:40:00+01:00"},
+    "source": "dodash"
+}"#;
+
+fn a_note() -> Value {
+    serde_json::from_str(A_NOTE).unwrap()
+}
+
+#[tokio::test]
+async fn the_notes_route_exists_only_when_a_key_was_given() {
+    let h = harness();
+    let response = h.post_note(Some(NOTES_KEY), A_NOTE).await;
+    // Like any unknown path, it falls under the OAuth guard.
+    assert!(!response.status().is_success(), "{}", response.status());
+    assert!(!h.dir.path().join("raw/notes").exists());
+}
+
+#[tokio::test]
+async fn a_note_needs_the_key() {
+    let h = harness_with_notes();
+    let before = h.commit_count();
+    for key in [None, Some("wrong"), Some(&NOTES_KEY[1..])] {
+        let response = h.post_note(key, a_note().to_string()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{key:?}");
+        assert!(!body_text(response).await.contains(NOTES_KEY));
+    }
+    // An OAuth access token is not the notes key either.
+    let access = h.access().await;
+    let response = h.post_note(Some(&access), a_note().to_string()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(h.commit_count(), before);
+    assert!(!h.dir.path().join("raw/notes").exists());
+}
+
+#[tokio::test]
+async fn a_note_becomes_a_new_page_committed_for_the_owner() {
+    let h = harness_with_notes();
+    let response = h.post_note(Some(NOTES_KEY), A_NOTE).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let answer: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let path = "raw/notes/2026-12-02-2340-reunion-avec-yoann.md";
+    assert_eq!(answer["path"], path);
+    assert_eq!(answer["created"], true);
+    assert!(answer["commit"].is_string(), "{answer}");
+    assert_eq!(
+        fs::read_to_string(h.dir.path().join(path)).unwrap(),
+        "---\ntype: \"note\"\nsource: \"dodash\"\ncree: \"2026-12-02T23:40:00+01:00\"\n---\n\n\
+         # Réunion avec Yoann\n\nOn attend janvier.\n"
+    );
+    assert_ne!(h.last_author(), "Claude (wiki-llm-mcp)");
+    let index = fs::read_to_string(h.dir.path().join("WIKI-INDEX.md")).unwrap();
+    assert!(
+        index.contains("2026-12-02-2340-reunion-avec-yoann"),
+        "{index}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_note_sent_twice_is_written_once() {
+    let h = harness_with_notes();
+    let first = h.post_note(Some(NOTES_KEY), a_note().to_string()).await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let commits = h.commit_count();
+    let again = h.post_note(Some(NOTES_KEY), a_note().to_string()).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    let answer: Value = serde_json::from_str(&body_text(again).await).unwrap();
+    assert_eq!(
+        answer["path"],
+        "raw/notes/2026-12-02-2340-reunion-avec-yoann.md"
+    );
+    assert_eq!(answer["created"], false);
+    assert_eq!(h.commit_count(), commits);
+}
+
+#[tokio::test]
+async fn a_different_note_with_the_same_name_gets_a_suffix() {
+    let h = harness_with_notes();
+    h.post_note(Some(NOTES_KEY), a_note().to_string()).await;
+    let mut other = a_note();
+    other["content"] = json!("Autre chose.");
+    for expected in ["-2.md", "-3.md"] {
+        let response = h.post_note(Some(NOTES_KEY), other.to_string()).await;
+        if expected == "-3.md" {
+            // Identical to the second one: found again, not a third file.
+            assert_eq!(response.status(), StatusCode::OK);
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let answer: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert!(
+            answer["path"].as_str().unwrap().ends_with(expected),
+            "{answer}"
+        );
+    }
+    let mut third = a_note();
+    third["content"] = json!("Encore autre chose.");
+    let response = h.post_note(Some(NOTES_KEY), third.to_string()).await;
+    let answer: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(
+        answer["path"],
+        "raw/notes/2026-12-02-2340-reunion-avec-yoann-3.md"
+    );
+    // The first note is untouched.
+    let first = fs::read_to_string(
+        h.dir
+            .path()
+            .join("raw/notes/2026-12-02-2340-reunion-avec-yoann.md"),
+    )
+    .unwrap();
+    assert!(first.contains("On attend janvier."));
+}
+
+#[tokio::test]
+async fn invalid_notes_are_refused_and_write_nothing() {
+    let h = harness_with_notes();
+    let before = h.commit_count();
+    let cases = [
+        "not json".to_string(),
+        json!({}).to_string(),
+        json!({"content": "x", "path": "../../etc/passwd"}).to_string(),
+        json!({"content": "x", "properties": {"Bad": "x"}}).to_string(),
+        json!({"title": "a\nb", "content": "x"}).to_string(),
+        json!({"content": "x", "date": "demain"}).to_string(),
+    ];
+    for case in cases {
+        let response = h.post_note(Some(NOTES_KEY), case.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+        let answer: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert!(answer["error"].is_string(), "{answer}");
+    }
+    let huge = json!({"content": "x".repeat(2 * 1024 * 1024)}).to_string();
+    let response = h.post_note(Some(NOTES_KEY), huge).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(h.commit_count(), before);
+}
+
+#[tokio::test]
+async fn a_note_without_a_date_is_named_after_the_server_clock() {
+    let h = harness_with_notes();
+    let response = h
+        .post_note(
+            Some(NOTES_KEY),
+            json!({"content": "Juste du texte"}).to_string(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let answer: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let path = answer["path"].as_str().unwrap();
+    // raw/notes/YYYY-MM-DD-HHMM-note.md
+    assert!(
+        path.starts_with("raw/notes/20") && path.ends_with("-note.md"),
+        "{path}"
+    );
+    assert_eq!(
+        path.len(),
+        "raw/notes/2026-12-02-2340-note.md".len(),
+        "{path}"
+    );
 }

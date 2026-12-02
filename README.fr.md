@@ -19,6 +19,7 @@ peut être supprimé par son intermédiaire sans votre accord.
   - [Supprimer](#supprimer)
   - [Ajouter des fichiers](#ajouter-des-fichiers)
   - [Proposer de nouvelles règles](#proposer-de-nouvelles-règles)
+  - [Ajouter des notes depuis un autre outil](#ajouter-des-notes-depuis-un-autre-outil)
 - [Mode distant (Claude mobile et web)](#mode-distant-claude-mobile-et-web)
   - [Avec Docker Compose](#avec-docker-compose)
   - [Sans Docker](#sans-docker)
@@ -52,8 +53,8 @@ peut être supprimé par son intermédiaire sans votre accord.
   celles ajoutées ou déplacées dans Obsidian depuis.
 
 Par défaut, il n'y a ni outil de suppression, ni moyen d'envoyer un fichier, ni
-moyen de proposer de nouvelles règles : vous autorisez chacun au démarrage du
-serveur, voir
+moyen de proposer de nouvelles règles, ni moyen pour un autre outil d'ajouter
+des notes : vous autorisez chacun au démarrage du serveur, voir
 [Fichiers et suppression](#fichiers-et-suppression). `.git`, `.obsidian` et les
 fichiers cachés sont hors d'atteinte, comme tout ce qui se trouve en dehors du
 coffre.
@@ -293,6 +294,55 @@ règles dès sa prochaine conversation.
   poussée depuis un autre appareil, par exemple), l'approbation est refusée :
   demandez une nouvelle proposition.
 - Modifier `WIKI.md` avec Git ou Obsidian fonctionne toujours comme avant.
+
+### Ajouter des notes depuis un autre outil
+
+Un autre de vos outils (un tableau de bord, un script, un raccourci sur le
+téléphone) peut ajouter des notes au coffre sans passer par Claude. Donnez une
+clé au serveur, dans un fichier que vous seul pouvez lire :
+
+```sh
+openssl rand -hex 32 > notes-key && chmod 600 notes-key
+wiki-llm-mcp serve ./vault --public-url https://wiki.example.com --notes-key-file notes-key
+```
+
+L'outil envoie ensuite chaque note à `POST /api/notes`, avec la clé :
+
+```sh
+curl https://wiki.example.com/api/notes \
+  -H "Authorization: Bearer $(cat notes-key)" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Réunion avec Sam", "content": "On attend janvier.",
+       "date": "2026-12-02T23:40:00+01:00",
+       "properties": {"type": "note", "source": "tableau-de-bord"},
+       "source": "tableau-de-bord"}'
+```
+
+La note devient une nouvelle page, `raw/notes/2026-12-02-2340-reunion-avec-sam.md`,
+avec `properties` en en-tête (front matter, dans l'ordre donné), le titre en
+intertitre, puis le contenu. Elle est commitée et poussée, dans un commit qui
+n'est pas signé par le LLM. Les règles par défaut traitent `raw/` comme des
+sources : demandez à Claude d'intégrer vos notes au wiki quand vous voulez.
+
+- Tous les champs sont facultatifs, mais une note a besoin d'un titre ou d'un
+  contenu. `date` (RFC 3339, avec décalage horaire) donne le nom du fichier ;
+  sans elle, c'est l'horloge du serveur, en UTC. Les noms de propriétés
+  utilisent des minuscules, des chiffres, `-` et `_` ; les valeurs tiennent sur
+  une ligne. Une requête fait 1 Mo au plus.
+- Une note ne remplace jamais rien : un nom déjà pris reçoit un suffixe (`-2`,
+  `-3`…). Renvoyer exactement la même note est sans danger : la réponse est
+  `200` avec le chemin de la page existante au lieu de `201`, et rien n'est
+  écrit. Un outil peut donc réessayer après une réponse perdue sans créer de
+  doublon.
+- La réponse donne le chemin (`path`) de la page, le `commit`, et s'il a été
+  poussé (`pushed`).
+- `--notes-folder` change le dossier (`raw/notes` par défaut).
+- La clé est un mot de passe : qui la détient peut ajouter des notes, mais ne
+  peut rien lire ni modifier. Gardez la route sur un réseau privé quand vous le
+  pouvez, par exemple en faisant refuser `/api/` par votre proxy inverse sur
+  l'adresse publique, pendant que l'autre outil joint le serveur directement.
+  Pour changer de clé, écrivez-en une nouvelle dans le fichier et redémarrez le
+  serveur.
 
 ## Mode distant (Claude mobile et web)
 

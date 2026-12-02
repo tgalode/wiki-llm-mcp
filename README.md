@@ -19,6 +19,7 @@ through it unless you allow it.
   - [Deleting](#deleting)
   - [Adding files](#adding-files)
   - [Proposing new rules](#proposing-new-rules)
+  - [Adding notes from another tool](#adding-notes-from-another-tool)
 - [Remote mode (Claude mobile and web)](#remote-mode-claude-mobile-and-web)
   - [With Docker Compose](#with-docker-compose)
   - [Without Docker](#without-docker)
@@ -49,8 +50,9 @@ through it unless you allow it.
   a read of it always lists the pages as they are now, including those added or
   moved in Obsidian since.
 
-By default there is no delete tool, no way to send a file and no way to
-propose new rules: you allow each of them when starting the server, see
+By default there is no delete tool, no way to send a file, no way to propose
+new rules and no way for another tool to add notes: you allow each of them when
+starting the server, see
 [Files and deletion](#files-and-deletion). `.git`, `.obsidian` and hidden files
 are out of reach, as is anything outside the vault.
 
@@ -274,6 +276,52 @@ conversation.
   from another device, for example), the approval is refused: ask for a new
   proposal.
 - Editing `WIKI.md` with Git or Obsidian keeps working as before.
+
+### Adding notes from another tool
+
+Another tool of yours (a dashboard, a script, a phone shortcut) can add notes
+to the vault without going through Claude. Give the server a key, in a file
+that only you can read:
+
+```sh
+openssl rand -hex 32 > notes-key && chmod 600 notes-key
+wiki-llm-mcp serve ./vault --public-url https://wiki.example.com --notes-key-file notes-key
+```
+
+The tool then sends each note to `POST /api/notes`, with the key:
+
+```sh
+curl https://wiki.example.com/api/notes \
+  -H "Authorization: Bearer $(cat notes-key)" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Meeting with Sam", "content": "We wait for January.",
+       "date": "2026-12-02T23:40:00+01:00",
+       "properties": {"type": "note", "source": "dashboard"},
+       "source": "dashboard"}'
+```
+
+The note becomes a new page, `raw/notes/2026-12-02-2340-meeting-with-sam.md`,
+with `properties` as its front matter (in the order given), the title as a
+heading, then the content. It is committed and pushed, in a commit that is not
+signed by the LLM. The default rules treat `raw/` as sources: ask Claude to work
+your notes into the wiki whenever you like.
+
+- Every field is optional, but a note needs a title or some content. `date`
+  (RFC 3339, with an offset) names the file; without it, the server's clock in
+  UTC does. Property names use lowercase letters, digits, `-` and `_`; values
+  are single lines of text. Requests are limited to 1 MB.
+- A note never replaces anything: a name already in use gets a suffix (`-2`,
+  `-3`...). Sending the very same note again is safe: the answer is `200`
+  with the path of the existing page instead of `201`, and nothing is written.
+  A tool can retry after a lost answer without making duplicates.
+- The answer gives the `path` of the page, the `commit`, and whether it was
+  `pushed`.
+- `--notes-folder` changes the folder (`raw/notes` by default).
+- The key is a password: whoever has it can add notes, but cannot read or
+  change anything. Keep the route on a private network when you can, for
+  example by having your reverse proxy refuse `/api/` on the public address
+  while the other tool reaches the server directly. To change the key, write a
+  new one to the file and restart the server.
 
 ## Remote mode (Claude mobile and web)
 

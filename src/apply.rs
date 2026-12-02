@@ -621,6 +621,63 @@ pub fn add_file(vault: &Vault, path: &str, bytes: Vec<u8>) -> Result<ApplyReport
     transact(vault, &reason, None, |plan| plan.add_file(path, bytes))
 }
 
+/// Most suffixes tried before giving up on a note name (`stem-2` … `stem-N`).
+const MAX_NOTE_SUFFIX: usize = 100;
+
+/// Where a note sent through the notes API landed.
+#[derive(Debug)]
+pub struct NoteWritten {
+    pub path: String,
+    /// False when the very same note was already there: nothing was written.
+    pub created: bool,
+    pub report: ApplyReport,
+}
+
+/// Adds a note sent by another tool of the owner, as a new page in `folder`.
+/// It never replaces anything: a name already in use gets a suffix, except
+/// when the page there has exactly the same content, which means the same
+/// note was sent twice (an answer lost on the way). The commit is not signed
+/// by the LLM: the note comes from the owner.
+pub fn add_note(
+    vault: &Vault,
+    folder: &str,
+    stem: &str,
+    content: &str,
+    reason: &str,
+) -> Result<NoteWritten> {
+    let reason = check_reason(reason)?;
+    let mut landed: Option<(String, bool)> = None;
+    let report = transact(vault, &reason, None, |plan| {
+        for n in 1..=MAX_NOTE_SUFFIX {
+            let name = if n == 1 {
+                format!("{folder}/{stem}.md")
+            } else {
+                format!("{folder}/{stem}-{n}.md")
+            };
+            let page = Vault::normalize(&name)?;
+            ensure_not_protected(&page)?;
+            ensure_size(&page, content)?;
+            plan.vault.check_writable(&page)?;
+            if plan.ensure_free(&page).is_ok() {
+                plan.set(&page, content.to_string());
+                landed = Some((page, true));
+                return Ok(());
+            }
+            if plan.vault.read_page(&page).ok().as_deref() == Some(content) {
+                landed = Some((page, false));
+                return Ok(());
+            }
+        }
+        bail!("too many notes named {folder}/{stem}");
+    })?;
+    let (path, created) = landed.context("no note was placed")?;
+    Ok(NoteWritten {
+        path,
+        created,
+        report,
+    })
+}
+
 /// The rules file as it is now, empty when there is none: what a proposal of
 /// new rules is compared with.
 pub fn current_rules(vault: &Vault) -> String {
@@ -672,7 +729,15 @@ fn transact(
     let mut plan = Plan::new(vault);
     build(&mut plan)?;
 
-    let commit = write_and_commit(vault, &plan, reason, author)?;
+    // A plan that changes nothing (a note sent twice) writes nothing: no index
+    // refresh, no `git add` without paths.
+    let changes_something =
+        !(plan.written.is_empty() && plan.files.is_empty() && plan.removed.is_empty());
+    let commit = if changes_something {
+        write_and_commit(vault, &plan, reason, author)?
+    } else {
+        None
+    };
     // Also sends commits that an earlier offline call could not push.
     let pushed = upstream && push_remote(root, &mut warnings);
     warnings.extend(plan.warnings.iter().cloned());

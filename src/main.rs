@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use rmcp::{transport::stdio, ServiceExt};
 use wiki_llm_mcp::{
     init::{init, is_initialized},
+    notes::{read_key_file, NotesAccess, DEFAULT_FOLDER as NOTES_FOLDER},
     oauth::{
         check_secret, create_secret, normalize_public_url, stored_secret, Lifetimes, OAuthConfig,
         SECRET_ENV,
@@ -57,6 +58,16 @@ enum Commands {
         /// secret. Remote mode only.
         #[arg(long, requires = "public_url")]
         allow_rules: bool,
+        /// Accept notes from another tool of yours (a dashboard, a script) on
+        /// `POST /api/notes`, authenticated with the key stored in this file
+        /// (at least 32 characters: `openssl rand -hex 32`). Each note becomes
+        /// a new page; nothing is ever replaced. Remote mode only; keep the
+        /// route on a private network.
+        #[arg(long, requires = "public_url")]
+        notes_key_file: Option<PathBuf>,
+        /// Folder notes are added to.
+        #[arg(long, requires = "notes_key_file", default_value = NOTES_FOLDER)]
+        notes_folder: String,
     },
     /// Disconnect every remote client of a vault.
     Revoke { path: PathBuf },
@@ -127,8 +138,18 @@ async fn main() -> Result<()> {
             allow_delete,
             allow_upload,
             allow_rules,
+            notes_key_file,
+            notes_folder,
         } => {
             let public_url = normalize_public_url(&public_url)?;
+            // Read first: a bad key file stops the server before anything is generated.
+            let notes = match notes_key_file {
+                Some(file) => Some(NotesAccess {
+                    key: read_key_file(&file)?,
+                    folder: notes_folder,
+                }),
+                None => None,
+            };
             let vault = open_vault(&path, init)?;
             let state_dir = remote::state_dir(&vault)?;
             // Never a command-line argument: those are visible to every process.
@@ -159,6 +180,7 @@ async fn main() -> Result<()> {
                 delete: allow_delete,
                 upload: allow_upload,
                 rules: allow_rules,
+                notes,
             };
             remote::serve(vault, config, allowed, bind).await?;
         }

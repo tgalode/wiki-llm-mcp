@@ -15,6 +15,7 @@ use rmcp::transport::streamable_http_server::session::never::NeverSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
 use crate::git::git_stdout;
+use crate::notes::{self, Notes, NotesAccess, MAX_REQUEST_BYTES};
 use crate::oauth::{
     authorization_server, authorize_page, authorize_submit, protected_resource, register,
     require_token, token, OAuth, OAuthConfig, TokenStore,
@@ -40,12 +41,14 @@ fn state_dir_of(root: &Path) -> Result<PathBuf> {
 }
 
 /// What the owner allowed on the command line. Nothing by default.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Allowed {
     pub delete: bool,
     pub upload: bool,
     /// Proposing new rules, which the owner approves on a page.
     pub rules: bool,
+    /// Adding notes from another tool, with a fixed key: `POST /api/notes`.
+    pub notes: Option<NotesAccess>,
 }
 
 pub fn build_app(vault: Vault, config: OAuthConfig, allowed: Allowed) -> Result<Router> {
@@ -67,6 +70,11 @@ pub fn build_app_with(
     let rules = allowed
         .rules
         .then(|| Rules::with_lifetime(vault.clone(), oauth.clone(), &public_url, link_lifetime));
+    let notes = allowed
+        .notes
+        .as_ref()
+        .map(|access| Notes::new(vault.clone(), access))
+        .transpose()?;
     let server = WikiServer::with_options(
         vault,
         Options {
@@ -127,6 +135,15 @@ pub fn build_app_with(
                 .route("/rules/{token}", get(rules::page).post(rules::approve))
                 .layer(DefaultBodyLimit::max(MAX_OAUTH_BODY_BYTES))
                 .with_state(rules),
+        );
+    }
+    // The notes API has its own key, given by the owner: no OAuth token.
+    if let Some(notes) = notes {
+        app = app.merge(
+            Router::new()
+                .route("/api/notes", post(notes::receive))
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+                .with_state(notes),
         );
     }
     Ok(app)
